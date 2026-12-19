@@ -40,26 +40,32 @@ func (p *PrefixedClient) Unprefixed() RedisClient {
 
 // Unprefixed returns a lazy view: taking it does not connect; its first use resolves l
 // (sharing l's connection) and uses the resolved client's unprefixed view. A resolved
-// client without one is used as it is: its keys keep its prefix, l's warning says so once,
-// and the view's Close still leaves the shared connection open.
+// client without one is used as it is: its keys keep its prefix, l's warning says so once
+// per lazy client (not when the prefix is empty, as the keys are then already as given),
+// and closing the view or its replica still leaves the shared connections open. AsUnprefixed
+// reports true for a lazy client before it connects, so it can't know this in advance.
 func (l *LazyFallbackClient) Unprefixed() RedisClient {
 	return NewLazyFallbackClient(func() (RedisClient, error) {
 		resolved := l.resolve()
 		if view, ok := AsUnprefixed(resolved); ok {
 			return view, nil
 		}
-		if l.logWarn != nil {
-			l.logWarn("Redis client has no unprefixed view: shared keys keep the prefix " + resolved.GetPrefix())
+		if prefix := resolved.GetPrefix(); prefix != "" && l.logWarn != nil {
+			l.warnOnce.Do(func() {
+				l.logWarn("Redis client has no unprefixed view: shared keys keep the prefix " + prefix)
+			})
 		}
 		return noCloseClient{resolved}, nil
 	}, nil)
 }
 
-// noCloseClient is a client used through a view: its Close leaves the connection, which
-// belongs to the client the view was taken from, open.
+// noCloseClient is a client used through a view: its Close, and its replica's, leave the
+// connections, which belong to the client the view was taken from, open.
 type noCloseClient struct{ RedisClient }
 
 func (noCloseClient) Close() error { return nil }
+
+func (c noCloseClient) ReadReplica() RedisClient { return noCloseClient{c.RedisClient.ReadReplica()} }
 
 // Unprefixed returns the noop client itself: it has no keys.
 func (n *noopClient) Unprefixed() RedisClient { return n }

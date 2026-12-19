@@ -200,6 +200,33 @@ func TestLazyFallbackClient_Unprefixed_ResolvedClientWithoutView(t *testing.T) {
 
 	require.NoError(t, u.Close())
 	assert.False(t, conn.closed.Load(), "closing the view leaves the shared connection open")
+	require.NoError(t, u.ReadReplica().Close())
+	assert.False(t, conn.closed.Load(), "closing the view's replica leaves it open too")
+
+	// A second view of the same lazy client does not warn again.
+	_, _ = lazy.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
+	assert.Len(t, warnings, 1, "warned once per lazy client")
+}
+
+// No warning callback, or a resolved client with no prefix (its keys are already as given):
+// the view works and nothing panics or warns.
+func TestLazyFallbackClient_Unprefixed_NoWarningNeeded(t *testing.T) {
+	ctx := context.Background()
+	rdb, hook := newRecordingClient(t)
+	quiet := NewLazyFallbackClient(func() (RedisClient, error) {
+		return &prefixOnlyClient{RedisClient: NewPrefixedClient(rdb, "auth:")}, nil
+	}, nil)
+	_, err := quiet.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
+	require.NoError(t, err)
+
+	var warnings []string
+	unprefixed := NewLazyFallbackClient(func() (RedisClient, error) {
+		return &prefixOnlyClient{RedisClient: NewPrefixedClient(rdb, "auth:").Unprefixed()}, nil
+	}, func(msg string) { warnings = append(warnings, msg) })
+	_, err = unprefixed.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
+	require.NoError(t, err)
+	assert.Empty(t, warnings, "no prefix, nothing to warn about")
+	assert.Equal(t, []string{"auth:audit:fallback:queue", "audit:fallback:queue"}, hook.keys())
 }
 
 // Closing a resolved lazy view leaves the lazy client's connection open; closing the lazy
@@ -277,4 +304,8 @@ func TestMockRedisClient_Unprefixed(t *testing.T) {
 	n, err := m.LLen(ctx, "audit:fallback:queue")
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n, "the view shares the mock's storage")
+	assert.Equal(t, "", u.ReadReplica().GetPrefix())
+	v, ok := AsUnprefixed(u)
+	require.True(t, ok)
+	assert.Equal(t, "", v.GetPrefix())
 }

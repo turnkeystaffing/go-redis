@@ -13,10 +13,11 @@ import (
 // If the factory fails on first use, all subsequent calls get noop behavior
 // (cache misses, silent no-ops) — same as if Redis were disabled.
 type LazyFallbackClient struct {
-	once    sync.Once
-	inner   RedisClient
-	factory func() (RedisClient, error)
-	logWarn func(msg string) // log warning on fallback (nil-safe)
+	once     sync.Once
+	inner    RedisClient
+	factory  func() (RedisClient, error)
+	logWarn  func(msg string) // log warning on fallback (nil-safe)
+	warnOnce sync.Once        // the unprefixed views' "no view" warning, once per client
 }
 
 // NewLazyFallbackClient creates a client that connects Redis on first method call.
