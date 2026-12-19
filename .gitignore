@@ -24,3 +24,8 @@ coverage*.out
 Thumbs.db
 *.tmp
 *.swp
+
+# Personal Claude/agent files and task worktrees (dh kit)
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/worktrees/
