@@ -2,6 +2,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -174,3 +175,106 @@ func TestAsUnprefixed_ClientWithoutView(t *testing.T) {
 
 // prefixOnlyClient implements RedisClient but not Unprefixable, like a service's own fake.
 type prefixOnlyClient struct{ RedisClient }
+
+// A lazy client whose factory returns a client without an unprefixed view: the view uses
+// that client as it is (its keys keep the prefix, as before this change), says so once
+// through the lazy client's warning, and its Close leaves the shared connection open.
+func TestLazyFallbackClient_Unprefixed_ResolvedClientWithoutView(t *testing.T) {
+	ctx := context.Background()
+	rdb, hook := newRecordingClient(t)
+	conn := &closeRecorder{Client: rdb}
+	var warnings []string
+	lazy := NewLazyFallbackClient(func() (RedisClient, error) {
+		return &prefixOnlyClient{RedisClient: NewPrefixedClient(conn, "auth:")}, nil
+	}, func(msg string) { warnings = append(warnings, msg) })
+
+	u, ok := AsUnprefixed(lazy)
+	require.True(t, ok, "a lazy client can't know before it connects")
+	_, _ = u.LPush(ctx, "audit:fallback:queue", "event")
+	_, _ = u.LPush(ctx, "audit:fallback:queue", "event")
+
+	assert.Equal(t, []string{"auth:audit:fallback:queue", "auth:audit:fallback:queue"}, hook.keys(),
+		"without a view the keys keep the prefix")
+	require.Len(t, warnings, 1, "warned once")
+	assert.Contains(t, warnings[0], "no unprefixed view")
+
+	require.NoError(t, u.Close())
+	assert.False(t, conn.closed.Load(), "closing the view leaves the shared connection open")
+}
+
+// Closing a resolved lazy view leaves the lazy client's connection open; closing the lazy
+// client closes it.
+func TestLazyFallbackClient_Unprefixed_CloseLeavesConnectionOpen(t *testing.T) {
+	ctx := context.Background()
+	rdb, _ := newRecordingClient(t)
+	conn := &closeRecorder{Client: rdb}
+	lazy := NewLazyFallbackClient(func() (RedisClient, error) {
+		return NewPrefixedClient(conn, "auth:"), nil
+	}, nil)
+
+	u, _ := AsUnprefixed(lazy)
+	_, _ = u.LPush(ctx, "audit:fallback:queue", "event")
+	require.NoError(t, u.Close())
+	assert.False(t, conn.closed.Load())
+
+	require.NoError(t, lazy.Close())
+	assert.True(t, conn.closed.Load())
+}
+
+// When the lazy client's factory fails, its view is a noop too.
+func TestLazyFallbackClient_Unprefixed_FactoryFails(t *testing.T) {
+	lazy := NewLazyFallbackClient(func() (RedisClient, error) {
+		return nil, errors.New("redis down")
+	}, nil)
+
+	u, ok := AsUnprefixed(lazy)
+	require.True(t, ok)
+	_, err := u.BRPop(context.Background(), time.Millisecond, "audit:fallback:queue")
+	assert.ErrorIs(t, err, redis.Nil, "noop behaviour")
+	assert.Equal(t, "", u.GetPrefix())
+}
+
+// A pipeline taken from the view adds no prefix either.
+func TestPrefixedClient_Unprefixed_Pipeline(t *testing.T) {
+	ctx := context.Background()
+	rdb, hook := newRecordingClient(t)
+	u := NewPrefixedClient(rdb, "auth:").Unprefixed()
+
+	pipe := u.Pipeline()
+	pipe.Expire(ctx, "audit:fallback:deadletter", time.Hour)
+	require.NoError(t, pipe.Exec(ctx))
+
+	assert.Equal(t, []string{"audit:fallback:deadletter"}, hook.keys())
+}
+
+// Closing the view's read replica leaves the replica connection open.
+func TestPrefixedClient_Unprefixed_ReplicaCloseLeavesConnectionOpen(t *testing.T) {
+	rdb, _ := newRecordingClient(t)
+	replicaRdb, _ := newRecordingClient(t)
+	replica := &closeRecorder{Client: replicaRdb}
+	p := NewPrefixedClient(rdb, "auth:")
+	p.SetReplicaClient(replica)
+
+	r := p.Unprefixed().ReadReplica()
+	assert.Equal(t, "", r.GetPrefix())
+	require.NoError(t, r.Close())
+	assert.False(t, replica.closed.Load())
+}
+
+// The mock's view stores keys as given, like the mock itself, and reports no prefix,
+// like the real views.
+func TestMockRedisClient_Unprefixed(t *testing.T) {
+	ctx := context.Background()
+	m := NewMockRedisClient()
+
+	u, ok := AsUnprefixed(m)
+	require.True(t, ok)
+	assert.Equal(t, "", u.GetPrefix())
+	assert.Equal(t, "get-native-auth:", m.GetPrefix())
+
+	_, err := u.LPush(ctx, "audit:fallback:queue", "event")
+	require.NoError(t, err)
+	n, err := m.LLen(ctx, "audit:fallback:queue")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n, "the view shares the mock's storage")
+}
