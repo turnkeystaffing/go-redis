@@ -36,6 +36,12 @@ func (m *MockRedisClient) GetPrefix() string {
 	return m.prefix
 }
 
+// Unprefixed returns the mock itself: it stores keys exactly as given (it never adds its
+// prefix), so a test sees shared keys such as audit:fallback:queue unchanged.
+func (m *MockRedisClient) Unprefixed() RedisClient {
+	return m
+}
+
 // Get simulates Redis GET command
 func (m *MockRedisClient) Get(ctx context.Context, key string) (CacheResult, error) {
 	m.mu.Lock()
