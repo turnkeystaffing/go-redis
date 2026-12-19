@@ -36,6 +36,25 @@ func (m *MockRedisClient) GetPrefix() string {
 	return m.prefix
 }
 
+// Unprefixed returns a view of the mock that shares its storage and reports no prefix,
+// like the real views. The mock stores keys exactly as given (it never adds its prefix), so
+// a test sees shared keys such as audit:fallback:queue unchanged either way.
+func (m *MockRedisClient) Unprefixed() RedisClient {
+	return mockView{m}
+}
+
+// mockView is the mock's unprefixed view.
+type mockView struct{ *MockRedisClient }
+
+func (mockView) GetPrefix() string          { return "" }
+func (v mockView) Unprefixed() RedisClient  { return v }
+func (v mockView) ReadReplica() RedisClient { return v }
+
+var (
+	_ Unprefixable = (*MockRedisClient)(nil)
+	_ Unprefixable = mockView{}
+)
+
 // Get simulates Redis GET command
 func (m *MockRedisClient) Get(ctx context.Context, key string) (CacheResult, error) {
 	m.mu.Lock()

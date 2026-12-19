@@ -107,6 +107,7 @@ type PrefixedClient struct {
 	client  redis.UniversalClient
 	replica *PrefixedClient // optional read-replica client; nil = use master for all reads
 	prefix  string
+	view    bool // an Unprefixed view: shares the connection, so Close leaves it open
 }
 
 // NewPrefixedClient creates a new client with automatic key prefixing via DI
@@ -327,6 +328,9 @@ func (p *PrefixedClient) Info(ctx context.Context, section ...string) (string, e
 }
 
 func (p *PrefixedClient) Close() error {
+	if p.view {
+		return nil // the connection belongs to the client the view was taken from
+	}
 	return p.client.Close()
 }
 
