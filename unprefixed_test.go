@@ -176,10 +176,12 @@ func TestAsUnprefixed_ClientWithoutView(t *testing.T) {
 // prefixOnlyClient implements RedisClient but not Unprefixable, like a service's own fake.
 type prefixOnlyClient struct{ RedisClient }
 
-// A lazy client whose factory returns a client without an unprefixed view: the view uses
-// that client as it is (its keys keep the prefix, as before this change), says so once
-// through the lazy client's warning, and its Close leaves the shared connection open.
-func TestLazyFallbackClient_Unprefixed_ResolvedClientWithoutView(t *testing.T) {
+// A lazy client whose factory returns a client without an unprefixed view: the view fails
+// closed. Every command through it returns ErrNoUnprefixedView and reaches no key, so a caller
+// such as go-audit sees an error and tries its next tier instead of writing shared keys under
+// the client's prefix. The lazy client's warning says so once, and closing the view or its
+// replica leaves the shared connection open.
+func TestLazyFallbackClient_Unprefixed_ResolvedClientWithoutViewFails(t *testing.T) {
 	ctx := context.Background()
 	rdb, hook := newRecordingClient(t)
 	conn := &closeRecorder{Client: rdb}
@@ -190,43 +192,104 @@ func TestLazyFallbackClient_Unprefixed_ResolvedClientWithoutView(t *testing.T) {
 
 	u, ok := AsUnprefixed(lazy)
 	require.True(t, ok, "a lazy client can't know before it connects")
-	_, _ = u.LPush(ctx, "audit:fallback:queue", "event")
-	_, _ = u.LPush(ctx, "audit:fallback:queue", "event")
+	_, err := u.LPush(ctx, "audit:fallback:queue", "event")
+	require.ErrorIs(t, err, ErrNoUnprefixedView)
+	_, err = u.BRPop(ctx, time.Millisecond, "audit:fallback:queue")
+	require.ErrorIs(t, err, ErrNoUnprefixedView)
+	assert.ErrorIs(t, u.Ping(ctx), ErrNoUnprefixedView, "health checks through the view see it too")
 
-	assert.Equal(t, []string{"auth:audit:fallback:queue", "auth:audit:fallback:queue"}, hook.keys(),
-		"without a view the keys keep the prefix")
+	assert.Empty(t, hook.keys(), "no command reaches Redis")
 	require.Len(t, warnings, 1, "warned once")
 	assert.Contains(t, warnings[0], "no unprefixed view")
 
 	require.NoError(t, u.Close())
 	assert.False(t, conn.closed.Load(), "closing the view leaves the shared connection open")
-	require.NoError(t, u.ReadReplica().Close())
+	r := u.ReadReplica()
+	_, err = r.LPush(ctx, "audit:fallback:queue", "event")
+	assert.ErrorIs(t, err, ErrNoUnprefixedView, "the view's replica fails too")
+	require.NoError(t, r.Close())
 	assert.False(t, conn.closed.Load(), "closing the view's replica leaves it open too")
 
-	// A second view of the same lazy client does not warn again.
-	_, _ = lazy.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
+	// A second view of the same lazy client fails too and does not warn again.
+	_, err = lazy.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
+	assert.ErrorIs(t, err, ErrNoUnprefixedView)
 	assert.Len(t, warnings, 1, "warned once per lazy client")
+
+	// The lazy client itself keeps working with its prefix.
+	_, err = lazy.LPush(ctx, "x", "v")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"auth:x"}, hook.keys())
 }
 
-// No warning callback, or a resolved client with no prefix (its keys are already as given):
-// the view works and nothing panics or warns.
-func TestLazyFallbackClient_Unprefixed_NoWarningNeeded(t *testing.T) {
+// The view fails closed whatever the resolved client's prefix, an empty one included (a client
+// without a view can't promise its keys are used as given), and a nil warning callback does
+// not panic.
+func TestLazyFallbackClient_Unprefixed_NoViewFailsWhateverThePrefix(t *testing.T) {
 	ctx := context.Background()
 	rdb, hook := newRecordingClient(t)
 	quiet := NewLazyFallbackClient(func() (RedisClient, error) {
 		return &prefixOnlyClient{RedisClient: NewPrefixedClient(rdb, "auth:")}, nil
 	}, nil)
 	_, err := quiet.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrNoUnprefixedView)
 
 	var warnings []string
-	unprefixed := NewLazyFallbackClient(func() (RedisClient, error) {
-		return &prefixOnlyClient{RedisClient: NewPrefixedClient(rdb, "auth:").Unprefixed()}, nil
+	noPrefix := NewLazyFallbackClient(func() (RedisClient, error) {
+		return &prefixOnlyClient{RedisClient: NewPrefixedClient(rdb, "")}, nil
 	}, func(msg string) { warnings = append(warnings, msg) })
-	_, err = unprefixed.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
-	require.NoError(t, err)
-	assert.Empty(t, warnings, "no prefix, nothing to warn about")
-	assert.Equal(t, []string{"auth:audit:fallback:queue", "audit:fallback:queue"}, hook.keys())
+	_, err = noPrefix.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
+	require.ErrorIs(t, err, ErrNoUnprefixedView)
+	assert.Len(t, warnings, 1, "an empty prefix is warned about too")
+	assert.Empty(t, hook.keys())
+}
+
+// Every method of the failing view returns ErrNoUnprefixedView, the deferred ones (Scan, a
+// pipeline) included, and none reaches Redis.
+func TestLazyFallbackClient_Unprefixed_FailingViewEveryMethod(t *testing.T) {
+	ctx := context.Background()
+	rdb, hook := newRecordingClient(t)
+	lazy := NewLazyFallbackClient(func() (RedisClient, error) {
+		return &prefixOnlyClient{RedisClient: NewPrefixedClient(rdb, "auth:")}, nil
+	}, nil)
+	u := lazy.Unprefixed()
+
+	errs := map[string]error{}
+	_, errs["Get"] = u.Get(ctx, "k")
+	_, errs["GetDel"] = u.GetDel(ctx, "k")
+	errs["Set"] = u.Set(ctx, "k", "v", time.Minute)
+	_, errs["SetNX"] = u.SetNX(ctx, "k", "v", time.Minute)
+	_, errs["Del"] = u.Del(ctx, "k")
+	_, errs["Exists"] = u.Exists(ctx, "k")
+	_, errs["Expire"] = u.Expire(ctx, "k", time.Minute)
+	_, errs["TTL"] = u.TTL(ctx, "k")
+	_, errs["Keys"] = u.Keys(ctx, "k*")
+	_, _, errs["Scan"] = u.Scan(ctx, 0, "k*", 10).Result()
+	_, errs["HGet"] = u.HGet(ctx, "k", "f")
+	errs["HSet"] = u.HSet(ctx, "k", "f", "v")
+	_, errs["HDel"] = u.HDel(ctx, "k", "f")
+	_, errs["SAdd"] = u.SAdd(ctx, "k", "m")
+	_, errs["SRem"] = u.SRem(ctx, "k", "m")
+	_, errs["SMembers"] = u.SMembers(ctx, "k")
+	_, errs["SCard"] = u.SCard(ctx, "k")
+	_, errs["LPush"] = u.LPush(ctx, "k", "v")
+	_, errs["LLen"] = u.LLen(ctx, "k")
+	_, errs["BRPop"] = u.BRPop(ctx, time.Millisecond, "k")
+	_, errs["Eval"] = u.Eval(ctx, "return 1", []string{"k"})
+	errs["Ping"] = u.Ping(ctx)
+	_, errs["Info"] = u.Info(ctx)
+
+	pipe := u.Pipeline()
+	incr := pipe.Incr(ctx, "k")
+	expire := pipe.Expire(ctx, "k", time.Minute)
+	errs["Pipeline.Exec"] = pipe.Exec(ctx)
+	_, errs["Pipeline.Incr"] = incr.Result()
+	_, errs["Pipeline.Expire"] = expire.Result()
+
+	for name, err := range errs {
+		assert.ErrorIs(t, err, ErrNoUnprefixedView, name)
+	}
+	assert.Equal(t, "", u.GetPrefix(), "the view adds no prefix")
+	assert.Empty(t, hook.keys(), "no command reaches Redis")
 }
 
 // Closing a resolved lazy view leaves the lazy client's connection open; closing the lazy
