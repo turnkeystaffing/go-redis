@@ -211,6 +211,14 @@ func TestLazyFallbackClient_Unprefixed_ResolvedClientWithoutViewFails(t *testing
 	require.NoError(t, r.Close())
 	assert.False(t, conn.closed.Load(), "closing the view's replica leaves it open too")
 
+	// A view of the failing view, or of its replica, fails closed too.
+	for name, c := range map[string]RedisClient{"view": u, "replica": r} {
+		v, ok := AsUnprefixed(c)
+		require.True(t, ok, name)
+		_, err = v.LPush(ctx, "audit:fallback:queue", "event")
+		assert.ErrorIs(t, err, ErrNoUnprefixedView, name)
+	}
+
 	// A second view of the same lazy client fails too and does not warn again.
 	_, err = lazy.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
 	assert.ErrorIs(t, err, ErrNoUnprefixedView)
@@ -258,8 +266,11 @@ func TestLazyFallbackClient_Unprefixed_FailingViewEveryMethod(t *testing.T) {
 	u := lazy.Unprefixed()
 
 	errs := map[string]error{}
-	_, errs["Get"] = u.Get(ctx, "k")
-	_, errs["GetDel"] = u.GetDel(ctx, "k")
+	var r CacheResult
+	r, errs["Get"] = u.Get(ctx, "k")
+	assert.Equal(t, CacheResult{}, r)
+	r, errs["GetDel"] = u.GetDel(ctx, "k")
+	assert.Equal(t, CacheResult{}, r)
 	errs["Set"] = u.Set(ctx, "k", "v", time.Minute)
 	acquired, err := u.SetNX(ctx, "k", "v", time.Minute)
 	errs["SetNX"] = err
@@ -268,9 +279,15 @@ func TestLazyFallbackClient_Unprefixed_FailingViewEveryMethod(t *testing.T) {
 	_, errs["Exists"] = u.Exists(ctx, "k")
 	_, errs["Expire"] = u.Expire(ctx, "k", time.Minute)
 	_, errs["TTL"] = u.TTL(ctx, "k")
-	_, errs["Keys"] = u.Keys(ctx, "k*")
-	_, _, errs["Scan"] = u.Scan(ctx, 0, "k*", 10).Result()
-	_, errs["HGet"] = u.HGet(ctx, "k", "f")
+	keys, err := u.Keys(ctx, "k*")
+	errs["Keys"] = err
+	assert.Nil(t, keys)
+	scanKeys, scanCursor, err := u.Scan(ctx, 0, "k*", 10).Result()
+	errs["Scan"] = err
+	assert.Nil(t, scanKeys)
+	assert.Zero(t, scanCursor)
+	r, errs["HGet"] = u.HGet(ctx, "k", "f")
+	assert.Equal(t, CacheResult{}, r)
 	errs["HSet"] = u.HSet(ctx, "k", "f", "v")
 	_, errs["HDel"] = u.HDel(ctx, "k", "f")
 	_, errs["SAdd"] = u.SAdd(ctx, "k", "m")
@@ -282,14 +299,20 @@ func TestLazyFallbackClient_Unprefixed_FailingViewEveryMethod(t *testing.T) {
 	_, errs["BRPop"] = u.BRPop(ctx, time.Millisecond, "k")
 	_, errs["Eval"] = u.Eval(ctx, "return 1", []string{"k"})
 	errs["Ping"] = u.Ping(ctx)
-	_, errs["Info"] = u.Info(ctx)
+	info, err := u.Info(ctx)
+	errs["Info"] = err
+	assert.Empty(t, info)
 
 	pipe := u.Pipeline()
 	incr := pipe.Incr(ctx, "k")
 	expire := pipe.Expire(ctx, "k", time.Minute)
 	errs["Pipeline.Exec"] = pipe.Exec(ctx)
-	_, errs["Pipeline.Incr"] = incr.Result()
-	_, errs["Pipeline.Expire"] = expire.Result()
+	incrN, err := incr.Result()
+	errs["Pipeline.Incr"] = err
+	assert.Zero(t, incrN)
+	expireSet, err := expire.Result()
+	errs["Pipeline.Expire"] = err
+	assert.False(t, expireSet)
 
 	for name, err := range errs {
 		assert.ErrorIs(t, err, ErrNoUnprefixedView, name)

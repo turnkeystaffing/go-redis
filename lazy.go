@@ -132,7 +132,8 @@ var _ RedisClient = (*LazyFallbackClient)(nil)
 func NewNoopClient() RedisClient { return &noopClient{} }
 
 // =============================================================================
-// noopClient — silent fallback when Redis is unavailable
+// noopClient — silent fallback when Redis is unavailable, or, with an error, the
+// failing unprefixed view (LazyFallbackClient.Unprefixed)
 // =============================================================================
 
 // noopClient returns zero values for all operations (cache misses, no-ops).

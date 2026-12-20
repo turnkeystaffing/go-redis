@@ -305,66 +305,6 @@ func TestLazyFallbackClient_CompileTimeCheck(t *testing.T) {
 	var _ RedisClient = (*LazyFallbackClient)(nil)
 }
 
-// TestNoopClient_Semantics verifies the noop client's contract:
-// reads return misses, writes succeed silently, SetNX is optimistic.
-func TestNoopClient_Semantics(t *testing.T) {
-	var c noopClient
-	ctx := context.Background()
-
-	t.Run("Get returns cache miss", func(t *testing.T) {
-		r, err := c.Get(ctx, "any")
-		require.NoError(t, err)
-		assert.False(t, r.Hit)
-	})
-
-	t.Run("GetDel returns cache miss", func(t *testing.T) {
-		r, err := c.GetDel(ctx, "any")
-		require.NoError(t, err)
-		assert.False(t, r.Hit)
-	})
-
-	t.Run("SetNX returns true (optimistic)", func(t *testing.T) {
-		ok, err := c.SetNX(ctx, "lock", "val", time.Minute)
-		require.NoError(t, err)
-		assert.True(t, ok, "noop SetNX should be optimistic for lock acquisition")
-	})
-
-	t.Run("Exists returns 0", func(t *testing.T) {
-		n, err := c.Exists(ctx, "key")
-		require.NoError(t, err)
-		assert.Equal(t, int64(0), n)
-	})
-
-	t.Run("TTL returns 0", func(t *testing.T) {
-		ttl, err := c.TTL(ctx, "key")
-		require.NoError(t, err)
-		assert.Equal(t, time.Duration(0), ttl)
-	})
-
-	t.Run("LPush returns 0", func(t *testing.T) {
-		n, err := c.LPush(ctx, "list", "val")
-		require.NoError(t, err)
-		assert.Equal(t, int64(0), n)
-	})
-
-	t.Run("LLen returns 0", func(t *testing.T) {
-		n, err := c.LLen(ctx, "list")
-		require.NoError(t, err)
-		assert.Equal(t, int64(0), n)
-	})
-
-	t.Run("Eval returns nil", func(t *testing.T) {
-		result, err := c.Eval(ctx, "script", nil)
-		require.NoError(t, err)
-		assert.Nil(t, result)
-	})
-
-	t.Run("Close is no-op", func(t *testing.T) {
-		err := c.Close()
-		require.NoError(t, err)
-	})
-}
-
 // TestNoopClient_EveryMethodSucceedsSilently pins the noop client's contract for every
 // method, so the failing unprefixed view (a noop client with an error, AIN-347) can't change
 // what the plain noop client returns.
@@ -372,54 +312,76 @@ func TestNoopClient_EveryMethodSucceedsSilently(t *testing.T) {
 	ctx := context.Background()
 	c := NewNoopClient()
 
-	errs := map[string]error{}
-	_, errs["Get"] = c.Get(ctx, "k")
-	_, errs["GetDel"] = c.GetDel(ctx, "k")
-	errs["Set"] = c.Set(ctx, "k", "v", time.Minute)
+	r, err := c.Get(ctx, "k")
+	require.NoError(t, err)
+	assert.Equal(t, CacheResult{}, r, "Get is a cache miss")
+	r, err = c.GetDel(ctx, "k")
+	require.NoError(t, err)
+	assert.Equal(t, CacheResult{}, r, "GetDel is a cache miss")
+	r, err = c.HGet(ctx, "k", "f")
+	require.NoError(t, err)
+	assert.Equal(t, CacheResult{}, r, "HGet is a cache miss")
+	require.NoError(t, c.Set(ctx, "k", "v", time.Minute))
+	require.NoError(t, c.HSet(ctx, "k", "f", "v"))
 	ok, err := c.SetNX(ctx, "k", "v", time.Minute)
-	errs["SetNX"] = err
-	assert.True(t, ok, "SetNX stays optimistic")
-	_, errs["Del"] = c.Del(ctx, "k")
-	_, errs["Exists"] = c.Exists(ctx, "k")
+	require.NoError(t, err)
+	assert.True(t, ok, "SetNX stays optimistic for lock acquisition")
 	expired, err := c.Expire(ctx, "k", time.Minute)
-	errs["Expire"] = err
+	require.NoError(t, err)
 	assert.False(t, expired)
-	_, errs["TTL"] = c.TTL(ctx, "k")
+	ttl, err := c.TTL(ctx, "k")
+	require.NoError(t, err)
+	assert.Zero(t, ttl)
+
+	for name, call := range map[string]func() (int64, error){
+		"Del":    func() (int64, error) { return c.Del(ctx, "k") },
+		"Exists": func() (int64, error) { return c.Exists(ctx, "k") },
+		"HDel":   func() (int64, error) { return c.HDel(ctx, "k", "f") },
+		"SAdd":   func() (int64, error) { return c.SAdd(ctx, "k", "m") },
+		"SRem":   func() (int64, error) { return c.SRem(ctx, "k", "m") },
+		"SCard":  func() (int64, error) { return c.SCard(ctx, "k") },
+		"LPush":  func() (int64, error) { return c.LPush(ctx, "k", "v") },
+		"LLen":   func() (int64, error) { return c.LLen(ctx, "k") },
+	} {
+		n, err := call()
+		require.NoError(t, err, name)
+		assert.Zero(t, n, name)
+	}
 	keys, err := c.Keys(ctx, "k*")
-	errs["Keys"] = err
+	require.NoError(t, err)
 	assert.Nil(t, keys)
+	members, err := c.SMembers(ctx, "k")
+	require.NoError(t, err)
+	assert.Nil(t, members)
 	scanKeys, cursor, err := c.Scan(ctx, 0, "k*", 10).Result()
-	errs["Scan"] = err
+	require.NoError(t, err)
 	assert.Nil(t, scanKeys)
 	assert.Zero(t, cursor)
-	_, errs["HGet"] = c.HGet(ctx, "k", "f")
-	errs["HSet"] = c.HSet(ctx, "k", "f", "v")
-	_, errs["HDel"] = c.HDel(ctx, "k", "f")
-	_, errs["SAdd"] = c.SAdd(ctx, "k", "m")
-	_, errs["SRem"] = c.SRem(ctx, "k", "m")
-	_, errs["SMembers"] = c.SMembers(ctx, "k")
-	_, errs["SCard"] = c.SCard(ctx, "k")
-	_, errs["LPush"] = c.LPush(ctx, "k", "v")
-	_, errs["LLen"] = c.LLen(ctx, "k")
-	_, errs["Eval"] = c.Eval(ctx, "return 1", []string{"k"})
-	errs["Ping"] = c.Ping(ctx)
+	result, err := c.Eval(ctx, "return 1", []string{"k"})
+	require.NoError(t, err)
+	assert.Nil(t, result)
+	require.NoError(t, c.Ping(ctx))
 	info, err := c.Info(ctx)
-	errs["Info"] = err
+	require.NoError(t, err)
 	assert.Empty(t, info)
-	errs["Close"] = c.Close()
+	require.NoError(t, c.Close())
 
 	pipe := c.Pipeline()
 	incr := pipe.Incr(ctx, "k")
 	exp := pipe.Expire(ctx, "k", time.Minute)
-	errs["Pipeline.Exec"] = pipe.Exec(ctx)
-	_, errs["Pipeline.Incr"] = incr.Result()
-	_, errs["Pipeline.Expire"] = exp.Result()
+	require.NoError(t, pipe.Exec(ctx))
+	n, err := incr.Result()
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	set, err := exp.Result()
+	require.NoError(t, err)
+	assert.False(t, set)
 
-	for name, err := range errs {
-		assert.NoError(t, err, name)
-	}
 	_, err = c.BRPop(ctx, time.Millisecond, "k")
 	assert.ErrorIs(t, err, goredis.Nil, "BRPop reports an empty queue")
 	assert.Equal(t, "", c.GetPrefix())
 	assert.Same(t, c, c.ReadReplica())
+	u, ok := AsUnprefixed(c)
+	require.True(t, ok)
+	assert.Same(t, c, u, "the noop client is its own unprefixed view")
 }
