@@ -22,7 +22,8 @@ type LazyFallbackClient struct {
 
 // NewLazyFallbackClient creates a client that connects Redis on first method call.
 // The factory should create the real PrefixedClient (connect + ping).
-// logWarn is called once if the factory fails (pass nil to suppress).
+// logWarn is called once if the factory fails, and once if an Unprefixed view resolves to a
+// client without one, whose commands then fail with ErrNoUnprefixedView (pass nil to suppress).
 func NewLazyFallbackClient(factory func() (RedisClient, error), logWarn func(string)) *LazyFallbackClient {
 	return &LazyFallbackClient{factory: factory, logWarn: logWarn}
 }

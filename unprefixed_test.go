@@ -201,6 +201,7 @@ func TestLazyFallbackClient_Unprefixed_ResolvedClientWithoutViewFails(t *testing
 	assert.Empty(t, hook.keys(), "no command reaches Redis")
 	require.Len(t, warnings, 1, "warned once")
 	assert.Contains(t, warnings[0], "no unprefixed view")
+	assert.Contains(t, warnings[0], "prefixOnlyClient", "the warning names the client's type")
 
 	require.NoError(t, u.Close())
 	assert.False(t, conn.closed.Load(), "closing the view leaves the shared connection open")
@@ -234,8 +235,11 @@ func TestLazyFallbackClient_Unprefixed_NoViewFailsWhateverThePrefix(t *testing.T
 	require.ErrorIs(t, err, ErrNoUnprefixedView)
 
 	var warnings []string
+	// NewPrefixedClient replaces an empty prefix with a default one; a view has none.
+	empty := &prefixOnlyClient{RedisClient: NewPrefixedClient(rdb, "auth:").Unprefixed()}
+	require.Equal(t, "", empty.GetPrefix())
 	noPrefix := NewLazyFallbackClient(func() (RedisClient, error) {
-		return &prefixOnlyClient{RedisClient: NewPrefixedClient(rdb, "")}, nil
+		return empty, nil
 	}, func(msg string) { warnings = append(warnings, msg) })
 	_, err = noPrefix.Unprefixed().LPush(ctx, "audit:fallback:queue", "event")
 	require.ErrorIs(t, err, ErrNoUnprefixedView)
@@ -288,6 +292,11 @@ func TestLazyFallbackClient_Unprefixed_FailingViewEveryMethod(t *testing.T) {
 	for name, err := range errs {
 		assert.ErrorIs(t, err, ErrNoUnprefixedView, name)
 	}
+	keys, cursor := u.Scan(ctx, 0, "k*", 10).Val()
+	assert.Empty(t, keys)
+	assert.Zero(t, cursor)
+	assert.Zero(t, incr.Val())
+	assert.False(t, expire.Val())
 	assert.Equal(t, "", u.GetPrefix(), "the view adds no prefix")
 	assert.Empty(t, hook.keys(), "no command reaches Redis")
 }

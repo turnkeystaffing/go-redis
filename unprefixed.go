@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -20,7 +21,9 @@ import (
 // implementations (test fakes, wrappers) keep compiling.
 type Unprefixable interface {
 	// Unprefixed returns a client on the same connection whose commands use keys exactly
-	// as given. Closing it does not close the shared connection.
+	// as given. Closing it does not close the shared connection. A lazy client's view whose
+	// resolved client has no view fails closed instead: every command returns
+	// ErrNoUnprefixedView (see LazyFallbackClient.Unprefixed).
 	Unprefixed() RedisClient
 }
 
@@ -53,12 +56,13 @@ func (p *PrefixedClient) Unprefixed() RedisClient {
 // l's warning says so once per lazy client. Closing the view leaves l's connection open.
 func (l *LazyFallbackClient) Unprefixed() RedisClient {
 	return NewLazyFallbackClient(func() (RedisClient, error) {
-		if view, ok := AsUnprefixed(l.resolve()); ok {
+		resolved := l.resolve()
+		if view, ok := AsUnprefixed(resolved); ok {
 			return view, nil
 		}
 		if l.logWarn != nil {
 			l.warnOnce.Do(func() {
-				l.logWarn("Redis client has no unprefixed view: commands on shared keys fail")
+				l.logWarn(fmt.Sprintf("Redis client %T has no unprefixed view: commands on shared keys fail", resolved))
 			})
 		}
 		return failingClient{err: ErrNoUnprefixedView}, nil
@@ -67,10 +71,13 @@ func (l *LazyFallbackClient) Unprefixed() RedisClient {
 
 // ErrNoUnprefixedView is returned by every command of a lazy client's unprefixed view when
 // the client the lazy client resolved to has no unprefixed view (LazyFallbackClient.Unprefixed).
+// It is permanent for that view, and it is returned at once: blocking commands such as BRPop
+// do not wait out their timeout, so a caller that retries backs off first, as it does for an
+// unreachable Redis.
 var ErrNoUnprefixedView = errors.New("redis: client has no unprefixed view, so shared keys are not reachable through it")
 
 // failingClient answers every command with err and touches no connection: its Close is a
-// no-op and it is its own replica.
+// no-op, and it is its own replica and its own unprefixed view.
 type failingClient struct{ err error }
 
 func (failingClient) GetPrefix() string                                  { return "" }
@@ -122,6 +129,7 @@ func (f failingClient) Ping(context.Context) error                      { return
 func (f failingClient) Info(context.Context, ...string) (string, error) { return "", f.err }
 func (failingClient) Close() error                                      { return nil }
 func (f failingClient) ReadReplica() RedisClient                        { return f }
+func (f failingClient) Unprefixed() RedisClient                         { return f }
 
 // failingScanCmd, failingPipeliner and its commands carry the failing client's error into
 // the deferred results.
@@ -153,6 +161,7 @@ func (n *noopClient) Unprefixed() RedisClient { return n }
 
 var (
 	_ RedisClient  = failingClient{}
+	_ Unprefixable = failingClient{}
 	_ Unprefixable = (*PrefixedClient)(nil)
 	_ Unprefixable = (*LazyFallbackClient)(nil)
 	_ Unprefixable = (*noopClient)(nil)
