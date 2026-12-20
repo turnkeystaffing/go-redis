@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	goredis "github.com/redis/go-redis/v9"
 )
 
 // fakeClient is a minimal RedisClient that tracks calls and returns configured values.
@@ -361,4 +363,63 @@ func TestNoopClient_Semantics(t *testing.T) {
 		err := c.Close()
 		require.NoError(t, err)
 	})
+}
+
+// TestNoopClient_EveryMethodSucceedsSilently pins the noop client's contract for every
+// method, so the failing unprefixed view (a noop client with an error, AIN-347) can't change
+// what the plain noop client returns.
+func TestNoopClient_EveryMethodSucceedsSilently(t *testing.T) {
+	ctx := context.Background()
+	c := NewNoopClient()
+
+	errs := map[string]error{}
+	_, errs["Get"] = c.Get(ctx, "k")
+	_, errs["GetDel"] = c.GetDel(ctx, "k")
+	errs["Set"] = c.Set(ctx, "k", "v", time.Minute)
+	ok, err := c.SetNX(ctx, "k", "v", time.Minute)
+	errs["SetNX"] = err
+	assert.True(t, ok, "SetNX stays optimistic")
+	_, errs["Del"] = c.Del(ctx, "k")
+	_, errs["Exists"] = c.Exists(ctx, "k")
+	expired, err := c.Expire(ctx, "k", time.Minute)
+	errs["Expire"] = err
+	assert.False(t, expired)
+	_, errs["TTL"] = c.TTL(ctx, "k")
+	keys, err := c.Keys(ctx, "k*")
+	errs["Keys"] = err
+	assert.Nil(t, keys)
+	scanKeys, cursor, err := c.Scan(ctx, 0, "k*", 10).Result()
+	errs["Scan"] = err
+	assert.Nil(t, scanKeys)
+	assert.Zero(t, cursor)
+	_, errs["HGet"] = c.HGet(ctx, "k", "f")
+	errs["HSet"] = c.HSet(ctx, "k", "f", "v")
+	_, errs["HDel"] = c.HDel(ctx, "k", "f")
+	_, errs["SAdd"] = c.SAdd(ctx, "k", "m")
+	_, errs["SRem"] = c.SRem(ctx, "k", "m")
+	_, errs["SMembers"] = c.SMembers(ctx, "k")
+	_, errs["SCard"] = c.SCard(ctx, "k")
+	_, errs["LPush"] = c.LPush(ctx, "k", "v")
+	_, errs["LLen"] = c.LLen(ctx, "k")
+	_, errs["Eval"] = c.Eval(ctx, "return 1", []string{"k"})
+	errs["Ping"] = c.Ping(ctx)
+	info, err := c.Info(ctx)
+	errs["Info"] = err
+	assert.Empty(t, info)
+	errs["Close"] = c.Close()
+
+	pipe := c.Pipeline()
+	incr := pipe.Incr(ctx, "k")
+	exp := pipe.Expire(ctx, "k", time.Minute)
+	errs["Pipeline.Exec"] = pipe.Exec(ctx)
+	_, errs["Pipeline.Incr"] = incr.Result()
+	_, errs["Pipeline.Expire"] = exp.Result()
+
+	for name, err := range errs {
+		assert.NoError(t, err, name)
+	}
+	_, err = c.BRPop(ctx, time.Millisecond, "k")
+	assert.ErrorIs(t, err, goredis.Nil, "BRPop reports an empty queue")
+	assert.Equal(t, "", c.GetPrefix())
+	assert.Same(t, c, c.ReadReplica())
 }

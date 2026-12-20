@@ -261,7 +261,9 @@ func TestLazyFallbackClient_Unprefixed_FailingViewEveryMethod(t *testing.T) {
 	_, errs["Get"] = u.Get(ctx, "k")
 	_, errs["GetDel"] = u.GetDel(ctx, "k")
 	errs["Set"] = u.Set(ctx, "k", "v", time.Minute)
-	_, errs["SetNX"] = u.SetNX(ctx, "k", "v", time.Minute)
+	acquired, err := u.SetNX(ctx, "k", "v", time.Minute)
+	errs["SetNX"] = err
+	assert.False(t, acquired, "a failing SetNX acquires nothing")
 	_, errs["Del"] = u.Del(ctx, "k")
 	_, errs["Exists"] = u.Exists(ctx, "k")
 	_, errs["Expire"] = u.Expire(ctx, "k", time.Minute)
