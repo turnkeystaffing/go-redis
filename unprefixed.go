@@ -1,5 +1,10 @@
 package redis
 
+import (
+	"errors"
+	"fmt"
+)
+
 // Unprefixable is implemented by clients that can give a view of themselves without their
 // key prefix. It is for keys shared between services, such as go-audit's fallback queue
 // (audit:fallback:queue), which every service must reach under the same name whatever its
@@ -14,7 +19,9 @@ package redis
 // implementations (test fakes, wrappers) keep compiling.
 type Unprefixable interface {
 	// Unprefixed returns a client on the same connection whose commands use keys exactly
-	// as given. Closing it does not close the shared connection.
+	// as given. Closing it does not close the shared connection. A lazy client's view whose
+	// resolved client has no view fails closed instead: every command returns
+	// ErrNoUnprefixedView (see LazyFallbackClient.Unprefixed).
 	Unprefixed() RedisClient
 }
 
@@ -39,35 +46,35 @@ func (p *PrefixedClient) Unprefixed() RedisClient {
 }
 
 // Unprefixed returns a lazy view: taking it does not connect; its first use resolves l
-// (sharing l's connection) and uses the resolved client's unprefixed view. A resolved
-// client without one is used as it is: its keys keep its prefix, l's warning says so once
-// per lazy client (not when the prefix is empty, as the keys are then already as given),
-// and closing the view or its replica still leaves the shared connections open. AsUnprefixed
-// reports true for a lazy client before it connects, so it can't know this in advance.
+// (sharing l's connection) and uses the resolved client's unprefixed view. AsUnprefixed
+// reports true for a lazy client before it connects, so it can't know in advance whether the
+// resolved client has a view. When it has none, the view fails closed: every command through
+// it, and through its replica, returns ErrNoUnprefixedView and reaches no key, rather than
+// using the client with its prefix, where the other services would never see the shared keys.
+// l's warning says so once per lazy client. Closing the view leaves l's connection open.
 func (l *LazyFallbackClient) Unprefixed() RedisClient {
 	return NewLazyFallbackClient(func() (RedisClient, error) {
 		resolved := l.resolve()
 		if view, ok := AsUnprefixed(resolved); ok {
 			return view, nil
 		}
-		if prefix := resolved.GetPrefix(); prefix != "" && l.logWarn != nil {
+		if l.logWarn != nil {
 			l.warnOnce.Do(func() {
-				l.logWarn("Redis client has no unprefixed view: shared keys keep the prefix " + prefix)
+				l.logWarn(fmt.Sprintf("Redis client %T has no unprefixed view: commands on shared keys fail", resolved))
 			})
 		}
-		return noCloseClient{resolved}, nil
+		return &noopClient{err: ErrNoUnprefixedView}, nil
 	}, nil)
 }
 
-// noCloseClient is a client used through a view: its Close, and its replica's, leave the
-// connections, which belong to the client the view was taken from, open.
-type noCloseClient struct{ RedisClient }
+// ErrNoUnprefixedView is returned by every command of a lazy client's unprefixed view when
+// the client the lazy client resolved to has no unprefixed view (LazyFallbackClient.Unprefixed).
+// It is permanent for that view, and it is returned at once: blocking commands such as BRPop
+// do not wait out their timeout, so a caller that retries backs off first, as it does for an
+// unreachable Redis.
+var ErrNoUnprefixedView = errors.New("redis: client has no unprefixed view, so shared keys are not reachable through it")
 
-func (noCloseClient) Close() error { return nil }
-
-func (c noCloseClient) ReadReplica() RedisClient { return noCloseClient{c.RedisClient.ReadReplica()} }
-
-// Unprefixed returns the noop client itself: it has no keys.
+// Unprefixed returns the noop client itself: it has no keys (or, with an error, reaches none).
 func (n *noopClient) Unprefixed() RedisClient { return n }
 
 var (

@@ -22,7 +22,8 @@ type LazyFallbackClient struct {
 
 // NewLazyFallbackClient creates a client that connects Redis on first method call.
 // The factory should create the real PrefixedClient (connect + ping).
-// logWarn is called once if the factory fails (pass nil to suppress).
+// logWarn is called once if the factory fails, and once if an Unprefixed view resolves to a
+// client without one, whose commands then fail with ErrNoUnprefixedView (pass nil to suppress).
 func NewLazyFallbackClient(factory func() (RedisClient, error), logWarn func(string)) *LazyFallbackClient {
 	return &LazyFallbackClient{factory: factory, logWarn: logWarn}
 }
@@ -131,72 +132,95 @@ var _ RedisClient = (*LazyFallbackClient)(nil)
 func NewNoopClient() RedisClient { return &noopClient{} }
 
 // =============================================================================
-// noopClient — silent fallback when Redis is unavailable
+// noopClient — silent fallback when Redis is unavailable, or, with an error, the
+// failing unprefixed view (LazyFallbackClient.Unprefixed)
 // =============================================================================
 
 // noopClient returns zero values for all operations (cache misses, no-ops).
 // Used as the fallback when lazy Redis connection fails in CLI mode.
-type noopClient struct{}
+//
+// With err set, every command returns err with the same zero values, and SetNX reports
+// false: the failing unprefixed view of a lazy client whose resolved client has none
+// (LazyFallbackClient.Unprefixed, ErrNoUnprefixedView). Close never fails and touches no
+// connection either way.
+type noopClient struct{ err error }
 
-func (n *noopClient) GetPrefix() string                                             { return "" }
-func (n *noopClient) Get(context.Context, string) (CacheResult, error)              { return CacheResult{}, nil }
-func (n *noopClient) GetDel(context.Context, string) (CacheResult, error)           { return CacheResult{}, nil }
-func (n *noopClient) Set(context.Context, string, interface{}, time.Duration) error { return nil }
+func (n *noopClient) GetPrefix() string                                { return "" }
+func (n *noopClient) Get(context.Context, string) (CacheResult, error) { return CacheResult{}, n.err }
+func (n *noopClient) GetDel(context.Context, string) (CacheResult, error) {
+	return CacheResult{}, n.err
+}
+func (n *noopClient) Set(context.Context, string, interface{}, time.Duration) error {
+	return n.err
+}
 func (n *noopClient) SetNX(context.Context, string, interface{}, time.Duration) (bool, error) {
-	return true, nil
+	return n.err == nil, n.err // optimistic only when it does not fail
 }
-func (n *noopClient) Del(context.Context, ...string) (int64, error)               { return 0, nil }
-func (n *noopClient) Exists(context.Context, ...string) (int64, error)            { return 0, nil }
-func (n *noopClient) Expire(context.Context, string, time.Duration) (bool, error) { return false, nil }
-func (n *noopClient) TTL(context.Context, string) (time.Duration, error)          { return 0, nil }
-func (n *noopClient) Keys(context.Context, string) ([]string, error)              { return nil, nil }
-func (n *noopClient) Scan(context.Context, uint64, string, int64) ScanCommand     { return &noopScanCmd{} }
+func (n *noopClient) Del(context.Context, ...string) (int64, error)    { return 0, n.err }
+func (n *noopClient) Exists(context.Context, ...string) (int64, error) { return 0, n.err }
+func (n *noopClient) Expire(context.Context, string, time.Duration) (bool, error) {
+	return false, n.err
+}
+func (n *noopClient) TTL(context.Context, string) (time.Duration, error) { return 0, n.err }
+func (n *noopClient) Keys(context.Context, string) ([]string, error)     { return nil, n.err }
+func (n *noopClient) Scan(context.Context, uint64, string, int64) ScanCommand {
+	return &noopScanCmd{err: n.err}
+}
 func (n *noopClient) HGet(context.Context, string, string) (CacheResult, error) {
-	return CacheResult{}, nil
+	return CacheResult{}, n.err
 }
-func (n *noopClient) HSet(context.Context, string, string, interface{}) error      { return nil }
-func (n *noopClient) HDel(context.Context, string, ...string) (int64, error)       { return 0, nil }
-func (n *noopClient) SAdd(context.Context, string, ...interface{}) (int64, error)  { return 0, nil }
-func (n *noopClient) SRem(context.Context, string, ...interface{}) (int64, error)  { return 0, nil }
-func (n *noopClient) SMembers(context.Context, string) ([]string, error)           { return nil, nil }
-func (n *noopClient) SCard(context.Context, string) (int64, error)                 { return 0, nil }
-func (n *noopClient) LPush(context.Context, string, ...interface{}) (int64, error) { return 0, nil }
-func (n *noopClient) LLen(context.Context, string) (int64, error)                  { return 0, nil }
+func (n *noopClient) HSet(context.Context, string, string, interface{}) error { return n.err }
+func (n *noopClient) HDel(context.Context, string, ...string) (int64, error)  { return 0, n.err }
+func (n *noopClient) SAdd(context.Context, string, ...interface{}) (int64, error) {
+	return 0, n.err
+}
+func (n *noopClient) SRem(context.Context, string, ...interface{}) (int64, error) {
+	return 0, n.err
+}
+func (n *noopClient) SMembers(context.Context, string) ([]string, error) { return nil, n.err }
+func (n *noopClient) SCard(context.Context, string) (int64, error)       { return 0, n.err }
+func (n *noopClient) LPush(context.Context, string, ...interface{}) (int64, error) {
+	return 0, n.err
+}
+func (n *noopClient) LLen(context.Context, string) (int64, error) { return 0, n.err }
 func (n *noopClient) BRPop(context.Context, time.Duration, ...string) ([]string, error) {
-	return nil, redis.Nil
+	if n.err != nil {
+		return nil, n.err
+	}
+	return nil, redis.Nil // an empty queue
 }
 func (n *noopClient) Eval(context.Context, string, []string, ...interface{}) (interface{}, error) {
-	return nil, nil
+	return nil, n.err
 }
-func (n *noopClient) Pipeline() RedisPipeliner                        { return &noopPipeliner{} }
-func (n *noopClient) Ping(context.Context) error                      { return nil }
-func (n *noopClient) Info(context.Context, ...string) (string, error) { return "", nil }
+func (n *noopClient) Pipeline() RedisPipeliner                        { return &noopPipeliner{err: n.err} }
+func (n *noopClient) Ping(context.Context) error                      { return n.err }
+func (n *noopClient) Info(context.Context, ...string) (string, error) { return "", n.err }
 func (n *noopClient) Close() error                                    { return nil }
 func (n *noopClient) ReadReplica() RedisClient                        { return n }
 
 var _ RedisClient = (*noopClient)(nil)
 
-// --- Noop command types for Scan and Pipeline ---
+// --- Noop command types for Scan and Pipeline (they carry the client's err) ---
 
-type noopScanCmd struct{}
+type noopScanCmd struct{ err error }
 
-func (noopScanCmd) Val() ([]string, uint64)           { return nil, 0 }
-func (noopScanCmd) Result() ([]string, uint64, error) { return nil, 0, nil }
+func (*noopScanCmd) Val() ([]string, uint64)             { return nil, 0 }
+func (c *noopScanCmd) Result() ([]string, uint64, error) { return nil, 0, c.err }
 
-type noopPipeliner struct{}
+type noopPipeliner struct{ err error }
 
-func (*noopPipeliner) Incr(_ context.Context, _ string) IntCommand { return &noopIntCmd{} }
-func (*noopPipeliner) Expire(_ context.Context, _ string, _ time.Duration) BoolCommand {
-	return &noopBoolCmd{}
+func (p *noopPipeliner) Incr(_ context.Context, _ string) IntCommand { return &noopIntCmd{err: p.err} }
+func (p *noopPipeliner) Expire(_ context.Context, _ string, _ time.Duration) BoolCommand {
+	return &noopBoolCmd{err: p.err}
 }
-func (*noopPipeliner) Exec(context.Context) error { return nil }
+func (p *noopPipeliner) Exec(context.Context) error { return p.err }
 
-type noopIntCmd struct{}
+type noopIntCmd struct{ err error }
 
-func (*noopIntCmd) Val() int64             { return 0 }
-func (*noopIntCmd) Result() (int64, error) { return 0, nil }
+func (*noopIntCmd) Val() int64               { return 0 }
+func (c *noopIntCmd) Result() (int64, error) { return 0, c.err }
 
-type noopBoolCmd struct{}
+type noopBoolCmd struct{ err error }
 
-func (*noopBoolCmd) Val() bool             { return false }
-func (*noopBoolCmd) Result() (bool, error) { return false, nil }
+func (*noopBoolCmd) Val() bool               { return false }
+func (c *noopBoolCmd) Result() (bool, error) { return false, c.err }
