@@ -26,7 +26,9 @@ type ClientConfig struct {
 
 	// Timeouts, passed to go-redis as they are. 0 is go-redis's default: 5s to connect, 3s for a
 	// read, the read timeout for a write, and one second more than the read timeout to wait for a
-	// free connection. Its negative values switch a limit off, so a command can wait forever.
+	// free connection. A read or write timeout of -1 is no limit (then only ContextTimeoutEnabled
+	// ends the wait), and -2 none at all. Don't use negative values for the other two: they fail at
+	// once.
 	DialTimeout  time.Duration
 	ReadTimeout  time.Duration
 	WriteTimeout time.Duration
