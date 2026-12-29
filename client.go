@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -22,6 +23,19 @@ type ClientConfig struct {
 	PoolSize     int
 	MinIdleConns int
 	MaxRetries   int
+
+	// Timeouts, passed to go-redis as they are. 0 is go-redis's default: 5s to connect, 3s for a
+	// read, the read timeout for a write, and one second more than the read timeout to wait for a
+	// free connection. A read or write timeout of -1 is no limit (then only ContextTimeoutEnabled
+	// ends the wait), and -2 none at all. Don't use negative values for the other two: they fail at
+	// once.
+	DialTimeout  time.Duration
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+	PoolTimeout  time.Duration
+	// ContextTimeoutEnabled ends a command at its context's deadline. Without it (the default) a
+	// command waits for an answer until ReadTimeout, also when its context has ended.
+	ContextTimeoutEnabled bool
 
 	// Sentinel mode (if enabled)
 	SentinelEnabled    bool
@@ -60,31 +74,41 @@ func NewUniversalClient(cfg *ClientConfig) (redis.UniversalClient, error) {
 		}
 
 		return redis.NewFailoverClient(&redis.FailoverOptions{
-			MasterName:       cfg.SentinelMasterName,
-			SentinelAddrs:    cfg.SentinelAddresses,
-			SentinelPassword: cfg.SentinelPassword,
-			Password:         cfg.Password,
-			DB:               cfg.DB,
-			PoolSize:         cfg.PoolSize,
-			MinIdleConns:     cfg.MinIdleConns,
-			MaxRetries:       cfg.MaxRetries,
-			TLSConfig:        tlsConfig,
-			Protocol:         2,
-			DisableIdentity:  true,
+			MasterName:            cfg.SentinelMasterName,
+			SentinelAddrs:         cfg.SentinelAddresses,
+			SentinelPassword:      cfg.SentinelPassword,
+			Password:              cfg.Password,
+			DB:                    cfg.DB,
+			PoolSize:              cfg.PoolSize,
+			MinIdleConns:          cfg.MinIdleConns,
+			MaxRetries:            cfg.MaxRetries,
+			DialTimeout:           cfg.DialTimeout,
+			ReadTimeout:           cfg.ReadTimeout,
+			WriteTimeout:          cfg.WriteTimeout,
+			PoolTimeout:           cfg.PoolTimeout,
+			ContextTimeoutEnabled: cfg.ContextTimeoutEnabled,
+			TLSConfig:             tlsConfig,
+			Protocol:              2,
+			DisableIdentity:       true,
 		}), nil
 	}
 
 	// Standalone mode
 	return redis.NewClient(&redis.Options{
-		Addr:            fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Password:        cfg.Password,
-		DB:              cfg.DB,
-		PoolSize:        cfg.PoolSize,
-		MinIdleConns:    cfg.MinIdleConns,
-		MaxRetries:      cfg.MaxRetries,
-		TLSConfig:       tlsConfig,
-		Protocol:        2,
-		DisableIdentity: true,
+		Addr:                  fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Password:              cfg.Password,
+		DB:                    cfg.DB,
+		PoolSize:              cfg.PoolSize,
+		MinIdleConns:          cfg.MinIdleConns,
+		MaxRetries:            cfg.MaxRetries,
+		DialTimeout:           cfg.DialTimeout,
+		ReadTimeout:           cfg.ReadTimeout,
+		WriteTimeout:          cfg.WriteTimeout,
+		PoolTimeout:           cfg.PoolTimeout,
+		ContextTimeoutEnabled: cfg.ContextTimeoutEnabled,
+		TLSConfig:             tlsConfig,
+		Protocol:              2,
+		DisableIdentity:       true,
 	}), nil
 }
 
@@ -112,18 +136,23 @@ func NewReadOnlyFailoverClient(cfg *ClientConfig) (redis.UniversalClient, error)
 	}
 
 	return redis.NewFailoverClient(&redis.FailoverOptions{
-		MasterName:       cfg.SentinelMasterName,
-		SentinelAddrs:    cfg.SentinelAddresses,
-		SentinelPassword: cfg.SentinelPassword,
-		Password:         cfg.Password,
-		DB:               cfg.DB,
-		PoolSize:         cfg.PoolSize,
-		MinIdleConns:     cfg.MinIdleConns,
-		MaxRetries:       cfg.MaxRetries,
-		TLSConfig:        tlsConfig,
-		Protocol:         2,
-		DisableIdentity:  true,
-		ReplicaOnly:      true, // Route ALL operations to replicas
+		MasterName:            cfg.SentinelMasterName,
+		SentinelAddrs:         cfg.SentinelAddresses,
+		SentinelPassword:      cfg.SentinelPassword,
+		Password:              cfg.Password,
+		DB:                    cfg.DB,
+		PoolSize:              cfg.PoolSize,
+		MinIdleConns:          cfg.MinIdleConns,
+		MaxRetries:            cfg.MaxRetries,
+		DialTimeout:           cfg.DialTimeout,
+		ReadTimeout:           cfg.ReadTimeout,
+		WriteTimeout:          cfg.WriteTimeout,
+		PoolTimeout:           cfg.PoolTimeout,
+		ContextTimeoutEnabled: cfg.ContextTimeoutEnabled,
+		TLSConfig:             tlsConfig,
+		Protocol:              2,
+		DisableIdentity:       true,
+		ReplicaOnly:           true, // Route ALL operations to replicas
 	}), nil
 }
 
